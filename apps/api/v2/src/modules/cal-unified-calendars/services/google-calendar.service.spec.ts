@@ -479,4 +479,47 @@ describe("GoogleCalendarService", () => {
       expect(list.mock.calls[1][0].pageToken).toBe("p2");
     });
   });
+
+  describe("readEventForReference (Dokumentuj ADR-0081)", () => {
+    const ref = {
+      uid: "gev-1",
+      externalCalendarId: "jan@example.cz",
+      credentialKey: { access_token: "x" },
+      delegationCredential: null,
+    };
+    const withGet = (get: jest.Mock) => MockCalendar.mockImplementationOnce(() => ({ events: { get } }));
+
+    it("returns the event when Google has it", async () => {
+      const get = jest.fn().mockResolvedValue({ data: { id: "gev-1", status: "confirmed" } });
+      withGet(get);
+      await expect(service.readEventForReference(ref)).resolves.toMatchObject({ state: "present" });
+      expect(get).toHaveBeenCalledWith({ calendarId: "jan@example.cz", eventId: "gev-1" });
+    });
+
+    it.each([404, 410])("treats Google %s as absence", async (code) => {
+      withGet(jest.fn().mockRejectedValue({ code }));
+      await expect(service.readEventForReference(ref)).resolves.toEqual({ state: "absent" });
+    });
+
+    it("treats a cancelled event as absence", async () => {
+      withGet(jest.fn().mockResolvedValue({ data: { id: "gev-1", status: "cancelled" } }));
+      await expect(service.readEventForReference(ref)).resolves.toEqual({ state: "absent" });
+    });
+
+    it.each([
+      [{ code: 500 }],
+      [{ code: 403 }],
+      [{ code: 429 }],
+      [new Error("socket hang up")],
+    ])("a failed read throws instead of looking like absence (%p)", async (err) => {
+      withGet(jest.fn().mockRejectedValue(err));
+      await expect(service.readEventForReference(ref)).rejects.toBeDefined();
+    });
+
+    it("missing credentials throw", async () => {
+      await expect(
+        service.readEventForReference({ ...ref, credentialKey: undefined })
+      ).rejects.toThrow(UnauthorizedException);
+    });
+  });
 });
