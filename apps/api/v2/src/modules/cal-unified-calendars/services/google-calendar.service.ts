@@ -101,6 +101,57 @@ export class GoogleCalendarService {
   }
 
   /**
+   * Dokumentuj fork (leadapp ADR-0081): AUTHORITATIVE read of the Google event behind one booking
+   * reference. Unlike `getEventDetails` (which turns every failure into a 404), this keeps the two
+   * answers that mean different things apart:
+   *  - `absent`  — Google said the event does not exist (404/410, with the calendar itself still
+   *                readable) or is `cancelled`,
+   *  - a thrown HttpException — the read FAILED (credentials, quota, network, 5xx): nothing is known.
+   * A caller that deletes on "absent" must never treat a failed read as absence.
+   */
+  async readEventForReference(ref: {
+    uid: string;
+    externalCalendarId: string | null;
+    credentialKey: Prisma.JsonValue | undefined;
+    delegationCredential: { id: string } | null;
+    ownerEmail?: string;
+  }): Promise<{ state: "present"; event: GoogleCalendarEventResponse } | { state: "absent" }> {
+    const calendar = await this.getAuthorizedCalendarInstance(
+      ref.ownerEmail,
+      ref.credentialKey,
+      ref.delegationCredential
+    );
+    try {
+      const res = await calendar.events.get({
+        calendarId: ref.externalCalendarId || "primary",
+        eventId: ref.uid,
+      });
+      if (!res.data) throw new InternalServerErrorException("Empty Google response");
+      if (String(res.data.status ?? "").toLowerCase() === "cancelled") return { state: "absent" };
+      return { state: "present", event: res.data as GoogleCalendarEventResponse };
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      const code = Number(
+        (error as { code?: string | number })?.code ??
+          (error as { response?: { status?: number } })?.response?.status ??
+          0
+      );
+      if (code === 404 || code === 410) {
+        // Google also answers 404 when the credential lost access to the CALENDAR (shared/secondary
+        // calendar unshared), not only when the event is gone. Only a readable calendar makes the
+        // 404 mean "event deleted"; otherwise it is a failed read.
+        try {
+          await calendar.calendars.get({ calendarId: ref.externalCalendarId || "primary" });
+        } catch (probeError) {
+          throw this.mapGoogleApiError(probeError, "Google calendar not readable");
+        }
+        return { state: "absent" };
+      }
+      throw this.mapGoogleApiError(error, "Failed to read the Google event");
+    }
+  }
+
+  /**
    * Gets an authorized Google Calendar instance
    * Tries delegation credentials first, falls back to direct OAuth
    */

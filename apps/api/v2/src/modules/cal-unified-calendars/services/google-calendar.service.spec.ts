@@ -41,7 +41,13 @@ jest.mock("@googleapis/calendar", () => ({
 }));
 
 import { GOOGLE_CALENDAR_TYPE } from "@calcom/platform-constants";
-import { BadRequestException, NotFoundException, UnauthorizedException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ForbiddenException,
+  InternalServerErrorException,
+  NotFoundException,
+  UnauthorizedException,
+} from "@nestjs/common";
 import { Test, TestingModule } from "@nestjs/testing";
 import { GoogleCalendarService } from "./google-calendar.service";
 import { BookingReferencesRepository_2024_08_13 } from "@/platform/bookings/2024-08-13/repositories/booking-references.repository";
@@ -477,6 +483,71 @@ describe("GoogleCalendarService", () => {
       expect(list.mock.calls[0][0].pageToken).toBeUndefined();
       expect(list.mock.calls[0][0].maxResults).toBe(250);
       expect(list.mock.calls[1][0].pageToken).toBe("p2");
+    });
+  });
+
+  describe("readEventForReference (Dokumentuj ADR-0081)", () => {
+    const ref = {
+      uid: "gev-1",
+      externalCalendarId: "jan@example.cz",
+      credentialKey: { access_token: "x" },
+      delegationCredential: null,
+    };
+    const calendarOk = () => jest.fn().mockResolvedValue({ data: { id: "jan@example.cz" } });
+    const withGoogle = (get: jest.Mock, calendarGet: jest.Mock = calendarOk()) =>
+      MockCalendar.mockImplementationOnce(() => ({ events: { get }, calendars: { get: calendarGet } }));
+
+    it("returns the event when Google has it", async () => {
+      const get = jest.fn().mockResolvedValue({ data: { id: "gev-1", status: "confirmed" } });
+      withGoogle(get);
+      await expect(service.readEventForReference(ref)).resolves.toMatchObject({ state: "present" });
+      expect(get).toHaveBeenCalledWith({ calendarId: "jan@example.cz", eventId: "gev-1" });
+    });
+
+    it.each([
+      [{ code: 404 }],
+      [{ code: 410 }],
+      [{ code: "404" }],
+      [{ response: { status: 404 } }],
+    ])("treats %p as absence when the calendar itself is readable", async (err) => {
+      const calendarGet = calendarOk();
+      withGoogle(jest.fn().mockRejectedValue(err), calendarGet);
+      await expect(service.readEventForReference(ref)).resolves.toEqual({ state: "absent" });
+      expect(calendarGet).toHaveBeenCalledWith({ calendarId: "jan@example.cz" });
+    });
+
+    it("a 404 on a calendar the credential can no longer read is a FAILED read, not absence", async () => {
+      withGoogle(jest.fn().mockRejectedValue({ code: 404 }), jest.fn().mockRejectedValue({ code: 404 }));
+      await expect(service.readEventForReference(ref)).rejects.toThrow(NotFoundException);
+    });
+
+    it("treats a cancelled event as absence", async () => {
+      withGoogle(jest.fn().mockResolvedValue({ data: { id: "gev-1", status: "cancelled" } }));
+      await expect(service.readEventForReference(ref)).resolves.toEqual({ state: "absent" });
+    });
+
+    it.each([
+      [{ code: 500 }, InternalServerErrorException],
+      [{ code: 403 }, ForbiddenException],
+      [{ code: 401 }, UnauthorizedException],
+      [new Error("socket hang up"), InternalServerErrorException],
+      // a transport error code wins over a stray status: never read as absence (upstream
+      // mapGoogleApiError then maps the status to 404 — still a THROWN failure, not `absent`)
+      [{ code: "ECONNRESET", response: { status: 404 } }, NotFoundException],
+    ])("a failed read throws instead of looking like absence (%p)", async (err, type) => {
+      withGoogle(jest.fn().mockRejectedValue(err));
+      await expect(service.readEventForReference(ref)).rejects.toThrow(type);
+    });
+
+    it("an empty Google response is a failure", async () => {
+      withGoogle(jest.fn().mockResolvedValue({ data: null }));
+      await expect(service.readEventForReference(ref)).rejects.toThrow(InternalServerErrorException);
+    });
+
+    it("missing credentials throw", async () => {
+      await expect(
+        service.readEventForReference({ ...ref, credentialKey: undefined })
+      ).rejects.toThrow(UnauthorizedException);
     });
   });
 });
