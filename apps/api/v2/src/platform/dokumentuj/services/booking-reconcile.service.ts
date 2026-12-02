@@ -1,6 +1,7 @@
 import { GoogleCalendarService } from "@/modules/cal-unified-calendars/services/google-calendar.service";
 import { PrismaWriteService } from "@/modules/prisma/prisma-write.service";
 import { Injectable, Logger } from "@nestjs/common";
+import { v5 as uuidv5 } from "uuid";
 
 import { GOOGLE_CALENDAR_TYPE } from "@calcom/platform-constants";
 import { BookingStatus } from "@calcom/prisma/enums";
@@ -15,15 +16,25 @@ import { BookingStatus } from "@calcom/prisma/enums";
  *  - create a new booking uid (unlike the upstream reschedule, which cancels + re-creates).
  *
  * That is why it does not go through RegularBookingService / handleCancelBooking: both fan out to
- * the calendar manager and the e-mail manager. A plain `updateMany` touches only the `Booking` row.
+ * the calendar manager and the e-mail manager.
  *
- * Two guards, in this order:
+ * Guards, in order:
  *  1. **Google is re-read right before the write** (authoritative). The requested target must be what
  *     Google shows NOW: for `moved` the event exists with exactly `start`/`end`; for `removed` Google
- *     answers 404/410 or `cancelled`. A stale detector observation (A → B arriving after the event
- *     already went B → C) is therefore refused with GOOGLE_STATE_MISMATCH instead of pinning Cal at B.
- *     A FAILED read is never taken as absence — it is `google_read_failed` and nothing is written.
- *  2. **Compare-and-swap on `expectedStart`** in the same `updateMany` that writes.
+ *     answers 404/410 (with the calendar itself still readable) or `cancelled`. A stale detector
+ *     observation (A → B arriving after the event already went B → C) is refused with
+ *     GOOGLE_STATE_MISMATCH instead of pinning Cal at B. A FAILED read is `google_read_failed`.
+ *  2. **Compare-and-swap on `expectedStart`** in the same transaction that writes.
+ *
+ * The write is ONE database transaction that also does the bookkeeping upstream would have done,
+ * because API v2's PrismaWriteService is a bare PrismaClient WITHOUT the `@calcom/prisma` extensions:
+ *  - `idempotencyKey` (unique per host+slot): cleared on `removed` (as the cancel extension does),
+ *    recomputed for the new slot on `moved` — otherwise the old slot stays "taken" forever and any new
+ *    booking there fails with a 409. A collision on `moved` means another live booking of this host
+ *    already sits at the new time → 409 SLOT_TAKEN, nothing written.
+ *  - pending `WebhookScheduledTriggers` and unfinished `Task` rows of the booking are deleted (as
+ *    upstream cancel does), so nothing fires at the old time. After a `moved` they are NOT re-scheduled
+ *    (that would be fan-out); Dokumentuj uses no Cal webhooks.
  *
  * Event state is compared, not the etag: the etag changes on ANY edit (title, description, guests),
  * which would turn harmless edits into conflicts; the start/end/existence are what this endpoint writes.
@@ -41,7 +52,7 @@ export type ReconciledBooking = {
 
 export type GoogleSeen = {
   eventId: string;
-  present: boolean;
+  present?: boolean;
   start?: string;
   end?: string;
   status?: string;
@@ -49,29 +60,30 @@ export type GoogleSeen = {
   updated?: string;
 };
 
+export type ConflictCode =
+  | "NOT_ACTIVE"
+  | "START_MISMATCH"
+  | "SLOT_TAKEN"
+  | "GOOGLE_STATE_MISMATCH"
+  | "NO_GOOGLE_REFERENCE"
+  | "AMBIGUOUS_GOOGLE_REFERENCE"
+  | "GOOGLE_EVENT_MISMATCH";
+
 export type ReconcileResult =
   | { outcome: "updated" | "noop"; booking: ReconciledBooking; google: GoogleSeen }
   | { outcome: "not_found" }
   | { outcome: "google_read_failed" }
-  | {
-      outcome: "conflict";
-      code:
-        | "NOT_ACTIVE"
-        | "START_MISMATCH"
-        | "GOOGLE_STATE_MISMATCH"
-        | "NO_GOOGLE_REFERENCE"
-        | "AMBIGUOUS_GOOGLE_REFERENCE"
-        | "GOOGLE_EVENT_MISMATCH";
-      booking: ReconciledBooking;
-      google?: GoogleSeen;
-    };
+  | { outcome: "conflict"; code: ConflictCode; booking: ReconciledBooking; google?: GoogleSeen };
 
 type Row = {
   id: number;
   uid: string;
+  userId: number | null;
+  reassignById: number | null;
   startTime: Date;
   endTime: Date;
   status: string;
+  cancellationReason: string | null;
   user: { email: string | null } | null;
   _count: { scheduledTriggers: number };
 };
@@ -83,7 +95,16 @@ type Ref = {
   delegationCredential: { id: string } | null;
 };
 
-export const RECONCILE_CANCELLATION_REASON = "Odstraněno ručně v Google kalendáři (srovnání z appky)";
+/** Shown to attendees on Cal's booking page, so it says what happened and nothing internal. */
+export const RECONCILE_CANCELLATION_REASON = "Schůzka byla odstraněna z kalendáře hostitele.";
+
+/** Same formula as `@calcom/prisma` `bookingIdempotencyKeyExtension` (create). */
+export function bookingIdempotencyKey(start: Date, end: Date, userId: number | null, reassignById: number | null) {
+  return uuidv5(
+    `${start.valueOf()}.${end.valueOf()}.${userId ?? undefined}${reassignById ? `.${reassignById}` : ""}`,
+    uuidv5.URL
+  );
+}
 
 @Injectable()
 export class BookingReconcileService {
@@ -107,7 +128,7 @@ export class BookingReconcileService {
     const owned = { uid: params.uid, userId: params.userId };
     if (params.change === "moved" && (!params.start || !params.end)) throw new Error("moved needs start and end");
 
-    const row = await this.readRow(owned);
+    const row = await this.readRow(prisma, owned);
     if (!row) return { outcome: "not_found" };
 
     // ── 1. Authoritative Google read ────────────────────────────────────────────────────────────
@@ -124,7 +145,8 @@ export class BookingReconcileService {
     if (refs.length > 1) return { outcome: "conflict", code: "AMBIGUOUS_GOOGLE_REFERENCE", booking: toOutput(row) };
     const ref = refs[0];
     if (params.googleEventId && params.googleEventId !== ref.uid) {
-      return { outcome: "conflict", code: "GOOGLE_EVENT_MISMATCH", booking: toOutput(row), google: { eventId: ref.uid, present: true } };
+      // Google was not read — report only which event belongs to the booking.
+      return { outcome: "conflict", code: "GOOGLE_EVENT_MISMATCH", booking: toOutput(row), google: { eventId: ref.uid } };
     }
 
     let google: GoogleSeen;
@@ -156,24 +178,57 @@ export class BookingReconcileService {
     const googleAgrees =
       params.change === "removed"
         ? !google.present
-        : google.present &&
-          google.start === params.start!.toISOString() &&
-          google.end === params.end!.toISOString();
+        : google.present === true &&
+          google.start === params.start?.toISOString() &&
+          google.end === params.end?.toISOString();
     if (!googleAgrees) {
       return { outcome: "conflict", code: "GOOGLE_STATE_MISMATCH", booking: toOutput(row), google };
     }
 
-    // ── 2. Compare-and-swap write ───────────────────────────────────────────────────────────────
+    // ── 2. Compare-and-swap write + bookkeeping, one transaction ────────────────────────────────
     const where = { ...owned, status: BookingStatus.ACCEPTED, startTime: params.expectedStart };
-    const { count } =
-      params.change === "moved"
-        ? await prisma.booking.updateMany({ where, data: { startTime: params.start, endTime: params.end } })
-        : await prisma.booking.updateMany({
-            where,
-            data: { status: BookingStatus.CANCELLED, cancellationReason: RECONCILE_CANCELLATION_REASON },
-          });
+    let count = 0;
+    try {
+      count = await prisma.$transaction(async (tx) => {
+        const res =
+          params.change === "moved"
+            ? await tx.booking.updateMany({
+                where,
+                data: {
+                  startTime: params.start,
+                  endTime: params.end,
+                  idempotencyKey: bookingIdempotencyKey(
+                    params.start as Date,
+                    params.end as Date,
+                    row.userId,
+                    row.reassignById
+                  ),
+                },
+              })
+            : await tx.booking.updateMany({
+                where,
+                data: {
+                  status: BookingStatus.CANCELLED,
+                  cancellationReason: RECONCILE_CANCELLATION_REASON,
+                  idempotencyKey: null,
+                },
+              });
+        if (res.count > 0) {
+          await tx.webhookScheduledTriggers.deleteMany({ where: { bookingId: row.id } });
+          await tx.task.deleteMany({ where: { referenceUid: row.uid, succeededAt: null } });
+        }
+        return res.count;
+      });
+    } catch (error) {
+      // Unique idempotencyKey: another live booking of this host already sits at the new time. The
+      // transaction rolled back, so `row` is still the current state.
+      if ((error as { code?: string })?.code === "P2002") {
+        return { outcome: "conflict", code: "SLOT_TAKEN", booking: toOutput(row), google };
+      }
+      throw error;
+    }
 
-    const after = await this.readRow(owned);
+    const after = await this.readRow(prisma, owned);
     if (!after) return { outcome: "not_found" };
     const booking = toOutput(after);
     if (count > 0) return { outcome: "updated", booking, google };
@@ -181,29 +236,39 @@ export class BookingReconcileService {
     // Nothing was written: either the row is already in the target state (a retry), or it moved on.
     const status = String(after.status).toLowerCase();
     if (params.change === "removed") {
-      if (status === "cancelled") return { outcome: "noop", booking, google };
+      // Only OUR earlier reconcile counts as "already done". A booking Cal cancelled for another reason
+      // (customer, reschedule → successor uid) is not aligned with what the caller believes.
+      if (status === "cancelled" && after.cancellationReason === RECONCILE_CANCELLATION_REASON) {
+        return { outcome: "noop", booking, google };
+      }
       if (status !== "accepted") return { outcome: "conflict", code: "NOT_ACTIVE", booking, google };
       return { outcome: "conflict", code: "START_MISMATCH", booking, google };
     }
     if (status !== "accepted") return { outcome: "conflict", code: "NOT_ACTIVE", booking, google };
     if (
-      after.startTime.getTime() === params.start!.getTime() &&
-      after.endTime.getTime() === params.end!.getTime()
+      after.startTime.getTime() === params.start?.getTime() &&
+      after.endTime.getTime() === params.end?.getTime()
     ) {
       return { outcome: "noop", booking, google };
     }
     return { outcome: "conflict", code: "START_MISMATCH", booking, google };
   }
 
-  private async readRow(owned: { uid: string; userId: number }): Promise<Row | null> {
-    return (await this.dbWrite.prisma.booking.findFirst({
+  private async readRow(
+    prisma: PrismaWriteService["prisma"],
+    owned: { uid: string; userId: number }
+  ): Promise<Row | null> {
+    return (await prisma.booking.findFirst({
       where: owned,
       select: {
         id: true,
         uid: true,
+        userId: true,
+        reassignById: true,
         startTime: true,
         endTime: true,
         status: true,
+        cancellationReason: true,
         user: { select: { email: true } },
         _count: { select: { scheduledTriggers: true } },
       },

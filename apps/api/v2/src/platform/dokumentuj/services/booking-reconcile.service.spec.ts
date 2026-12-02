@@ -1,6 +1,7 @@
 import {
   BookingReconcileService,
   RECONCILE_CANCELLATION_REASON,
+  bookingIdempotencyKey,
 } from "@/platform/dokumentuj/services/booking-reconcile.service";
 import type { GoogleCalendarService } from "@/modules/cal-unified-calendars/services/google-calendar.service";
 import type { PrismaWriteService } from "@/modules/prisma/prisma-write.service";
@@ -15,9 +16,13 @@ const C_END = new Date("2026-12-12T08:30:00.000Z");
 type Row = {
   id: number;
   uid: string;
+  userId: number;
+  reassignById: number | null;
   startTime: Date;
   endTime: Date;
   status: string;
+  cancellationReason: string | null;
+  idempotencyKey: string | null;
   user: { email: string | null };
   _count: { scheduledTriggers: number };
 };
@@ -27,13 +32,26 @@ type GoogleState =
   | { kind: "absent" }
   | { kind: "error"; message: string };
 
-/** In-memory Booking + BookingReference + a Google calendar that a test can move underneath us. */
-function makeService(opts: { row?: Row | null; ownerId?: number; refs?: number; google?: GoogleState } = {}) {
+/**
+ * In-memory Booking (+ other bookings holding idempotency keys), BookingReference, scheduled
+ * triggers, tasks, and a Google calendar a test can move underneath us. `$transaction` rolls the
+ * whole callback back on a throw, like Prisma does.
+ */
+function makeService(
+  opts: { row?: Row | null; ownerId?: number; refs?: number; google?: GoogleState; takenKeys?: string[] } = {}
+) {
   const state = {
     row: opts.row === undefined ? accepted() : opts.row ? { ...opts.row } : null,
     ownerId: opts.ownerId ?? 7,
     refs: opts.refs ?? 1,
     google: opts.google ?? ({ kind: "present", start: A, end: A_END } as GoogleState),
+    takenKeys: new Set(opts.takenKeys ?? []),
+    triggers: 2,
+    tasks: [
+      { referenceUid: "uid-1", succeededAt: null },
+      { referenceUid: "uid-1", succeededAt: new Date() },
+      { referenceUid: "other", succeededAt: null },
+    ] as { referenceUid: string; succeededAt: Date | null }[],
   };
   const updateMany = jest.fn(async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
     const r = state.row;
@@ -44,13 +62,20 @@ function makeService(opts: { row?: Row | null; ownerId?: number; refs?: number; 
       String(where.status).toLowerCase() === r.status &&
       (where.startTime as Date).getTime() === r.startTime.getTime();
     if (!hit) return { count: 0 };
+    if (typeof data.idempotencyKey === "string" && state.takenKeys.has(data.idempotencyKey)) {
+      throw Object.assign(new Error("Unique constraint failed on idempotencyKey"), { code: "P2002" });
+    }
     if (data.startTime) r!.startTime = data.startTime as Date;
     if (data.endTime) r!.endTime = data.endTime as Date;
     if (data.status) r!.status = String(data.status).toLowerCase();
+    if ("cancellationReason" in data) r!.cancellationReason = data.cancellationReason as string;
+    if ("idempotencyKey" in data) r!.idempotencyKey = data.idempotencyKey as string | null;
     return { count: 1 };
   });
   const findFirst = jest.fn(async ({ where }: { where: Record<string, unknown> }) =>
-    state.row && where.uid === state.row.uid && where.userId === state.ownerId ? { ...state.row } : null
+    state.row && where.uid === state.row.uid && where.userId === state.ownerId
+      ? { ...state.row, _count: { scheduledTriggers: state.triggers } }
+      : null
   );
   const findMany = jest.fn(async () =>
     Array.from({ length: state.refs }, (_, i) => ({
@@ -60,9 +85,37 @@ function makeService(opts: { row?: Row | null; ownerId?: number; refs?: number; 
       delegationCredential: null,
     }))
   );
+  const triggersDeleteMany = jest.fn(async ({ where }: { where: { bookingId: number } }) => {
+    const n = where.bookingId === state.row?.id ? state.triggers : 0;
+    state.triggers -= n;
+    return { count: n };
+  });
+  const tasksDeleteMany = jest.fn(async ({ where }: { where: { referenceUid: string; succeededAt: null } }) => {
+    const before = state.tasks.length;
+    state.tasks = state.tasks.filter(
+      (t) => !(t.referenceUid === where.referenceUid && t.succeededAt === where.succeededAt)
+    );
+    return { count: before - state.tasks.length };
+  });
+  const tx = {
+    booking: { updateMany },
+    webhookScheduledTriggers: { deleteMany: triggersDeleteMany },
+    task: { deleteMany: tasksDeleteMany },
+  };
+  const $transaction = jest.fn(async (fn: (t: typeof tx) => Promise<unknown>) => {
+    const snapshot = JSON.parse(JSON.stringify({ row: state.row, triggers: state.triggers, tasks: state.tasks }));
+    try {
+      return await fn(tx);
+    } catch (e) {
+      state.row = snapshot.row && { ...snapshot.row, startTime: new Date(snapshot.row.startTime), endTime: new Date(snapshot.row.endTime) };
+      state.triggers = snapshot.triggers;
+      state.tasks = snapshot.tasks;
+      throw e;
+    }
+  });
   // Anything else on prisma (create, attendees, e-mail tables, …) must never be touched.
   const prisma = new Proxy(
-    { booking: { updateMany, findFirst }, bookingReference: { findMany } },
+    { booking: { findFirst }, bookingReference: { findMany }, $transaction },
     {
       get(target, prop: string) {
         if (prop in target) return (target as Record<string, unknown>)[prop];
@@ -98,16 +151,27 @@ function makeService(opts: { row?: Row | null; ownerId?: number; refs?: number; 
     }
   ) as unknown as GoogleCalendarService;
   const dbWrite = { prisma } as unknown as PrismaWriteService;
-  return { service: new BookingReconcileService(dbWrite, google), updateMany, readEventForReference, state };
+  return {
+    service: new BookingReconcileService(dbWrite, google),
+    updateMany,
+    readEventForReference,
+    triggersDeleteMany,
+    tasksDeleteMany,
+    state,
+  };
 }
 
 function accepted(): Row {
   return {
     id: 1,
     uid: "uid-1",
+    userId: 7,
+    reassignById: null,
     startTime: A,
     endTime: A_END,
     status: "accepted",
+    cancellationReason: null,
+    idempotencyKey: bookingIdempotencyKey(A, A_END, 7, null),
     user: { email: "jan@example.cz" },
     _count: { scheduledTriggers: 0 },
   };
@@ -127,7 +191,33 @@ describe("BookingReconcileService", () => {
       google: { eventId: "gev-1", present: true, start: B.toISOString(), end: B_END.toISOString() },
     });
     expect(state.row!.startTime).toEqual(B);
-    expect(Object.keys(updateMany.mock.calls[0][0].data).sort()).toEqual(["endTime", "startTime"]);
+    expect(Object.keys(updateMany.mock.calls[0][0].data).sort()).toEqual(["endTime", "idempotencyKey", "startTime"]);
+  });
+
+  it("moved recomputes the idempotency key for the new slot (the old slot is bookable again)", async () => {
+    const { service, state } = makeService({ google: { kind: "present", start: B, end: B_END } });
+    await service.reconcile(move(B, B_END));
+    expect(state.row!.idempotencyKey).toBe(bookingIdempotencyKey(B, B_END, 7, null));
+    expect(state.row!.idempotencyKey).not.toBe(bookingIdempotencyKey(A, A_END, 7, null));
+  });
+
+  it("matches the @calcom/prisma extension formula (incl. reassignById)", () => {
+    // `${start.valueOf()}.${end.valueOf()}.${userId}` (+ `.${reassignById}`) under uuidv5.URL
+    expect(bookingIdempotencyKey(A, A_END, 7, null)).toBe(bookingIdempotencyKey(new Date(A), new Date(A_END), 7, null));
+    expect(bookingIdempotencyKey(A, A_END, 7, 3)).not.toBe(bookingIdempotencyKey(A, A_END, 7, null));
+    expect(bookingIdempotencyKey(A, A_END, 7, null)).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  it("moved onto a slot another live booking of the host holds is SLOT_TAKEN and nothing changes", async () => {
+    const { service, state, triggersDeleteMany } = makeService({
+      google: { kind: "present", start: B, end: B_END },
+      takenKeys: [bookingIdempotencyKey(B, B_END, 7, null)],
+    });
+    const res = await service.reconcile(move(B, B_END));
+    expect(res).toMatchObject({ outcome: "conflict", code: "SLOT_TAKEN", booking: { start: A.toISOString() } });
+    expect(state.row!.startTime).toEqual(A);
+    expect(state.row!.idempotencyKey).toBe(bookingIdempotencyKey(A, A_END, 7, null));
+    expect(triggersDeleteMany).not.toHaveBeenCalled();
   });
 
   it("A → B → C: a stale observation of B is refused once Google is already at C", async () => {
@@ -152,7 +242,7 @@ describe("BookingReconcileService", () => {
     const svc = makeService({ google: { kind: "present", start: B, end: B_END } });
     expect((await svc.service.reconcile(move(B, B_END))).outcome).toBe("updated");
     svc.state.google = { kind: "present", start: C, end: C_END };
-    expect((await svc.service.reconcile(move(B, B_END))).outcome).toBe("conflict");      // late duplicate of A → B
+    expect((await svc.service.reconcile(move(B, B_END))).outcome).toBe("conflict"); // late duplicate of A → B
     expect((await svc.service.reconcile(move(C, C_END, B))).outcome).toBe("updated");
     expect(svc.state.row!.startTime).toEqual(C);
   });
@@ -175,12 +265,42 @@ describe("BookingReconcileService", () => {
     expect(state.row!.startTime).toEqual(C);
   });
 
-  it("removed cancels in the database only after Google confirms absence", async () => {
+  it("removed cancels in the database only after Google confirms absence, and frees the slot", async () => {
     const { service, state, updateMany } = makeService({ google: { kind: "absent" } });
     const res = await service.reconcile(remove());
     expect(res).toMatchObject({ outcome: "updated", google: { present: false } });
     expect(state.row!.status).toBe("cancelled");
+    expect(state.row!.idempotencyKey).toBeNull();
     expect(updateMany.mock.calls[0][0].data.cancellationReason).toBe(RECONCILE_CANCELLATION_REASON);
+    expect(updateMany.mock.calls[0][0].data).not.toHaveProperty("rescheduledToUid");
+  });
+
+  it("deletes the booking's scheduled webhooks and unfinished tasks in the same transaction", async () => {
+    for (const [google, op] of [
+      [{ kind: "absent" }, remove()],
+      [{ kind: "present", start: B, end: B_END }, move(B, B_END)],
+    ] as const) {
+      const { service, state, triggersDeleteMany, tasksDeleteMany } = makeService({ google: google as GoogleState });
+      await service.reconcile(op);
+      expect(triggersDeleteMany).toHaveBeenCalledWith({ where: { bookingId: 1 } });
+      expect(tasksDeleteMany).toHaveBeenCalledWith({ where: { referenceUid: "uid-1", succeededAt: null } });
+      expect(state.triggers).toBe(0);
+      // finished task history and other bookings' tasks stay
+      expect(state.tasks).toEqual([
+        { referenceUid: "uid-1", succeededAt: expect.any(Date) },
+        { referenceUid: "other", succeededAt: null },
+      ]);
+    }
+  });
+
+  it("does not touch webhooks or tasks when nothing was written", async () => {
+    const { service, triggersDeleteMany, tasksDeleteMany } = makeService({
+      row: { ...accepted(), startTime: C, endTime: C_END },
+      google: { kind: "absent" },
+    });
+    expect((await service.reconcile(remove())).outcome).toBe("conflict");
+    expect(triggersDeleteMany).not.toHaveBeenCalled();
+    expect(tasksDeleteMany).not.toHaveBeenCalled();
   });
 
   it("removed while the event still exists in Google is refused", async () => {
@@ -199,9 +319,20 @@ describe("BookingReconcileService", () => {
     expect(state.row!.status).toBe("accepted");
   });
 
-  it("removed on an already cancelled booking is a noop", async () => {
-    const { service } = makeService({ row: { ...accepted(), status: "cancelled" }, google: { kind: "absent" } });
+  it("removed on a booking WE already cancelled is a noop", async () => {
+    const { service } = makeService({
+      row: { ...accepted(), status: "cancelled", cancellationReason: RECONCILE_CANCELLATION_REASON, idempotencyKey: null },
+      google: { kind: "absent" },
+    });
     expect((await service.reconcile(remove())).outcome).toBe("noop");
+  });
+
+  it("removed on a booking Cal cancelled for another reason (customer, reschedule) is NOT_ACTIVE", async () => {
+    const { service } = makeService({
+      row: { ...accepted(), status: "cancelled", cancellationReason: "Zákazník zrušil", idempotencyKey: null },
+      google: { kind: "absent" },
+    });
+    expect(await service.reconcile(remove())).toMatchObject({ outcome: "conflict", code: "NOT_ACTIVE" });
   });
 
   it("moved on a cancelled booking is NOT_ACTIVE", async () => {
@@ -224,10 +355,12 @@ describe("BookingReconcileService", () => {
     }
   });
 
-  it("a googleEventId that is not the booking's event is refused", async () => {
-    const { service, updateMany } = makeService({ google: { kind: "absent" } });
+  it("a googleEventId that is not the booking's event is refused without reading Google", async () => {
+    const { service, updateMany, readEventForReference } = makeService({ google: { kind: "absent" } });
     const res = await service.reconcile({ ...remove(), googleEventId: "someone-elses-event" });
-    expect(res).toMatchObject({ outcome: "conflict", code: "GOOGLE_EVENT_MISMATCH" });
+    expect(res).toMatchObject({ outcome: "conflict", code: "GOOGLE_EVENT_MISMATCH", google: { eventId: "gev-1" } });
+    expect((res as { google: Record<string, unknown> }).google).not.toHaveProperty("present");
+    expect(readEventForReference).not.toHaveBeenCalled();
     expect(updateMany).not.toHaveBeenCalled();
   });
 

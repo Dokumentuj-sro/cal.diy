@@ -41,7 +41,13 @@ jest.mock("@googleapis/calendar", () => ({
 }));
 
 import { GOOGLE_CALENDAR_TYPE } from "@calcom/platform-constants";
-import { BadRequestException, NotFoundException, UnauthorizedException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ForbiddenException,
+  InternalServerErrorException,
+  NotFoundException,
+  UnauthorizedException,
+} from "@nestjs/common";
 import { Test, TestingModule } from "@nestjs/testing";
 import { GoogleCalendarService } from "./google-calendar.service";
 import { BookingReferencesRepository_2024_08_13 } from "@/platform/bookings/2024-08-13/repositories/booking-references.repository";
@@ -487,33 +493,55 @@ describe("GoogleCalendarService", () => {
       credentialKey: { access_token: "x" },
       delegationCredential: null,
     };
-    const withGet = (get: jest.Mock) => MockCalendar.mockImplementationOnce(() => ({ events: { get } }));
+    const calendarOk = () => jest.fn().mockResolvedValue({ data: { id: "jan@example.cz" } });
+    const withGoogle = (get: jest.Mock, calendarGet: jest.Mock = calendarOk()) =>
+      MockCalendar.mockImplementationOnce(() => ({ events: { get }, calendars: { get: calendarGet } }));
 
     it("returns the event when Google has it", async () => {
       const get = jest.fn().mockResolvedValue({ data: { id: "gev-1", status: "confirmed" } });
-      withGet(get);
+      withGoogle(get);
       await expect(service.readEventForReference(ref)).resolves.toMatchObject({ state: "present" });
       expect(get).toHaveBeenCalledWith({ calendarId: "jan@example.cz", eventId: "gev-1" });
     });
 
-    it.each([404, 410])("treats Google %s as absence", async (code) => {
-      withGet(jest.fn().mockRejectedValue({ code }));
+    it.each([
+      [{ code: 404 }],
+      [{ code: 410 }],
+      [{ code: "404" }],
+      [{ response: { status: 404 } }],
+    ])("treats %p as absence when the calendar itself is readable", async (err) => {
+      const calendarGet = calendarOk();
+      withGoogle(jest.fn().mockRejectedValue(err), calendarGet);
       await expect(service.readEventForReference(ref)).resolves.toEqual({ state: "absent" });
+      expect(calendarGet).toHaveBeenCalledWith({ calendarId: "jan@example.cz" });
+    });
+
+    it("a 404 on a calendar the credential can no longer read is a FAILED read, not absence", async () => {
+      withGoogle(jest.fn().mockRejectedValue({ code: 404 }), jest.fn().mockRejectedValue({ code: 404 }));
+      await expect(service.readEventForReference(ref)).rejects.toThrow(NotFoundException);
     });
 
     it("treats a cancelled event as absence", async () => {
-      withGet(jest.fn().mockResolvedValue({ data: { id: "gev-1", status: "cancelled" } }));
+      withGoogle(jest.fn().mockResolvedValue({ data: { id: "gev-1", status: "cancelled" } }));
       await expect(service.readEventForReference(ref)).resolves.toEqual({ state: "absent" });
     });
 
     it.each([
-      [{ code: 500 }],
-      [{ code: 403 }],
-      [{ code: 429 }],
-      [new Error("socket hang up")],
-    ])("a failed read throws instead of looking like absence (%p)", async (err) => {
-      withGet(jest.fn().mockRejectedValue(err));
-      await expect(service.readEventForReference(ref)).rejects.toBeDefined();
+      [{ code: 500 }, InternalServerErrorException],
+      [{ code: 403 }, ForbiddenException],
+      [{ code: 401 }, UnauthorizedException],
+      [new Error("socket hang up"), InternalServerErrorException],
+      // a transport error code wins over a stray status: never read as absence (upstream
+      // mapGoogleApiError then maps the status to 404 — still a THROWN failure, not `absent`)
+      [{ code: "ECONNRESET", response: { status: 404 } }, NotFoundException],
+    ])("a failed read throws instead of looking like absence (%p)", async (err, type) => {
+      withGoogle(jest.fn().mockRejectedValue(err));
+      await expect(service.readEventForReference(ref)).rejects.toThrow(type);
+    });
+
+    it("an empty Google response is a failure", async () => {
+      withGoogle(jest.fn().mockResolvedValue({ data: null }));
+      await expect(service.readEventForReference(ref)).rejects.toThrow(InternalServerErrorException);
     });
 
     it("missing credentials throw", async () => {

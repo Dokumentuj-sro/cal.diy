@@ -55,6 +55,10 @@ export class BookingReconcileController {
     const expectedStart = new Date(body.expectedStart);
     const start = body.start ? new Date(body.start) : undefined;
     const end = body.end ? new Date(body.end) : undefined;
+    if (Number.isNaN(expectedStart.getTime())) {
+      throw new BadRequestException("expectedStart is not a valid date-time");
+    }
+    // NaN compares false, so an impossible start/end also ends here.
     if (body.change === "moved" && !(start && end && start.getTime() < end.getTime())) {
       throw new BadRequestException("moved needs start before end");
     }
